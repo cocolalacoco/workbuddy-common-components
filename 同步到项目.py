@@ -21,7 +21,7 @@ import hashlib
 LIB = os.path.dirname(os.path.abspath(__file__))
 
 # 需要同步的单文件零件（组件库里的文件名）
-PARTS = ["win32_dialogs.py", "path_memory.py"]
+PARTS = ["win32_dialogs.py", "path_memory.py", "stair.py"]
 
 # 需要同步的目录零件（组件库里的目录名，整个目录一起复制到项目同名目录）
 DIR_PARTS = ["slope"]
