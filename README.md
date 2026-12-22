@@ -76,6 +76,7 @@ python path_memory.py
 |---|---|---|
 | `win32_dialogs.py` | 弹 Windows 原生"选文件 / 选文件夹"框，选完必定关闭、不残留、不串路径 | cad2su（踩了双弹框、路径串台、64 位指针等多个坑后稳定） |
 | `path_memory.py` | 记住任意多个文件的上次路径，每个文件独立通道、跨软件隔离、跨重启有效 | cad2su（v2 按用户新要求扩展：任意数量、双隔离） |
+| `slope/`（目录零件） | 从含「坡」+「标高」图层的 DXF 算坡度几何。可独立出 `.skp`+分段图，也可把三角面融进主模型共用一个 `.skp`。分段/三角化规则已固化，建模引擎优先 SU2024 | cad2su 坡度建模 skill（核心算法原样，仅 SU 调用层适配 2024） |
 
 ## 怎么用（给不写代码的人看）
 
@@ -151,6 +152,59 @@ pm2.remember("cad", r"H:\别的图纸.dxf")   # 落在另一栋楼，pm 的 cad 
 
 **兼容老代码**：不传 `app` 时（`PathMemory(base_dir)`）行为与旧版完全一致，
 文件位置也不变；旧版固定的 `cad` / `model` / `outdir` 三类继续可用。
+
+### 零件 3：坡度建模 `slope/`（目录零件）
+
+这是一个**目录**，整目录一起同步（同步脚本的 `DIR_PARTS` 已登记）。给新项目用时，
+把整个 `slope/` 复制到项目里，然后：
+
+```python
+import sys
+sys.path.insert(0, r"H:\新项目")           # slope 目录的父目录
+from slope.slope_api import run_slope
+
+r = run_slope(
+    dxf_path=r"H:\图纸\坡度图.dxf",
+    out_dir=r"H:\输出",
+    min_seg=10, step_mm=100,       # 最少分段 / 长边切分步长(mm)
+    smooth=True, raw_anchor=True,
+    progress=print,                # 进度回调，可传 None
+)
+if r["ok"]:
+    print(r["skp"], r["png"])      # 模型 + 分段图路径
+```
+
+**想把坡度融进主模型（推荐，不单独出文件）**：用纯几何入口，只算三角面、不启动 SU、
+不落盘，再把三角面转成主模型的 mesh element 注入 `model["elements"]`，和墙体/图块
+共用同一个 model.json、同一次渲染、生成同一个 `.skp`：
+
+```python
+from slope.slope_api import compute_slope_geometry
+g = compute_slope_geometry(dxf_path, min_seg=10, step_mm=100, progress=print)
+# g["surfaces"]: [{name, triangles:[[[x,y,z],...],...]}, ...]，坐标是米（DXF/1000）
+# 注入主模型时按主模型 meta 对齐坐标系：
+#   xy: 坡度值 ×1000 ×scale_applied ×(1/out_scale) - origin
+#   z : 坡度值(标高文字，米) ×(1/out_scale)   （origin 只平移 xy）
+#
+# 单位约定（用户定，不要改成程序猜）：
+#   · 平面单位 = 程序开始时界面明确选择，默认毫米(mm)；scale_applied 就是这个确定值，
+#     不要读 INSUNITS、也不要按图幅大小猜。
+#   · 标高 = 标高文字数值（如 5.00 / 5 / 3 / 1.5）恒按「米」，与平面单位无关。
+#     所以 z 只乘 (1/out_scale)，绝不乘平面单位 scale_applied 或 ×1000。
+```
+
+目录里 5 个 `.py` 的分工：`slope_api.py`（统一入口：独立 `run_slope` + 纯几何 `compute_slope_geometry`）、
+`build_model_v13.py`（建模+SU 调用）、`v13_core.py`（分段核心）、`all_faces_v10.py`（分大段骨架）、
+`slope2su.py`（解析/三角化工具库）。`seed_empty.skp` 是 SU2024 触发脚本用的种子模型。
+
+**已固化的规矩，别改**：
+1. 分段/三角化规则全在 `v13_core.py` / `all_faces_v10.py` / `slope2su.py`，与 skill 原版逐字节一致，不要动。
+2. 唯一相对 skill 的改动是 `build_model_v13.py` 的 **SU 调用层**：优先 SketchUp 2024，
+   且 2024 启动时必须带种子 `.skp`（否则脚本不执行）。这是踩坑验证过的。
+3. 坡度标示面「上/下」方向来自坡度文字，不要改成按箭头尖端判断。
+4. 每类路径独立：坡度 DXF 用独立 key `slope`，不与常规 `cad` 串台。
+
+自检：`python slope/slope_api.py` 会打印找到的 SU 版本，应显示「优先版本 = 2024」。
 
 ## 怎么验证零件还正常
 

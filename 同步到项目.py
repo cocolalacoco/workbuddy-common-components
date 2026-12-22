@@ -20,8 +20,11 @@ import hashlib
 # 组件库自己所在目录
 LIB = os.path.dirname(os.path.abspath(__file__))
 
-# 需要同步的零件（组件库里的文件名）
+# 需要同步的单文件零件（组件库里的文件名）
 PARTS = ["win32_dialogs.py", "path_memory.py"]
+
+# 需要同步的目录零件（组件库里的目录名，整个目录一起复制到项目同名目录）
+DIR_PARTS = ["slope"]
 
 # 登记使用这些零件的项目；每个项目里零件放在这个相对路径
 PROJECTS = [
@@ -64,13 +67,48 @@ def main():
             same = md5(src) == md5(dst)
             if same:
                 print("  [一致] %s" % part)
+            elif check_only:
+                print("  [不一致] %s —— 项目副本与组件库不同，请运行同步" % part)
+                problems += 1
             else:
+                shutil.copy2(src, dst)
+                print("  [已更新] %s —— 已用组件库版本覆盖" % part)
+
+        # 目录零件：整个目录逐文件同步（含新增/删除的文件）
+        for part in DIR_PARTS:
+            src_dir = os.path.join(LIB, part)
+            dst_dir = os.path.join(proj, part)
+            if not os.path.isdir(src_dir):
+                print("  [失败] 组件库缺目录零件：%s" % part)
+                problems += 1
+                continue
+            if not os.path.isdir(dst_dir):
                 if check_only:
-                    print("  [不一致] %s —— 项目副本与组件库不同，请运行同步" % part)
+                    print("  [不一致] 目录零件缺失：%s —— 请运行同步" % part)
                     problems += 1
                 else:
-                    shutil.copy2(src, dst)
-                    print("  [已更新] %s —— 已用组件库版本覆盖" % part)
+                    shutil.copytree(src_dir, dst_dir)
+                    print("  [已复制] 目录零件 %s" % part)
+                continue
+            # 逐文件比对；忽略 __pycache__ 等非零件文件
+            src_files = {f for f in os.listdir(src_dir)
+                         if os.path.isfile(os.path.join(src_dir, f)) and f != "__init__.py"}
+            dst_files = {f for f in os.listdir(dst_dir)
+                         if os.path.isfile(os.path.join(dst_dir, f))}
+            diff = []
+            for f in sorted(src_files):
+                s, d = os.path.join(src_dir, f), os.path.join(dst_dir, f)
+                if not os.path.exists(d) or md5(s) != md5(d):
+                    diff.append(f)
+            if not diff:
+                print("  [一致] 目录零件 %s（%d 个文件）" % (part, len(src_files)))
+            elif check_only:
+                print("  [不一致] 目录零件 %s 不同：%s" % (part, ", ".join(diff)))
+                problems += 1
+            else:
+                for f in diff:
+                    shutil.copy2(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+                print("  [已更新] 目录零件 %s（%d 个文件）" % (part, len(diff)))
 
     print("\n" + "=" * 60)
     if check_only:
