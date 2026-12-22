@@ -8,9 +8,13 @@
 用户确定的建模规则（2026-12-22 最终版，勿改）：
   1. 含「楼梯」图层才启动；只建楼梯图层的内容（标高图层只读标高，不出几何）。
   2. 楼梯图层里每个闭合矩形 = 一个独立梯段，各自建模。
-  3. 走向轴 = 边线方向 = 梯段矩形长边（2026-12-22 用户规则，与坡度建模同构）：
-     段头/段尾是垂直走向的两条横截短边，两者之间的两条长边是边线，楼梯沿边线走。
+  3. 走向轴 = 边线方向 = 段头线与段尾线之间的连线（2026-12-22 用户最终规则，与坡度同构）：
+     段头线/段尾线 = 标高图层里的横截线（不是矩形短边，也不是"长边"）；
+     边线 = 连接段头线与段尾线的两条线，楼梯沿边线走。
+       - 横截线竖直 → 边线水平 → 走向沿 x
+       - 横截线水平 → 边线竖直 → 走向沿 y
      标高文字只判哪端是段头（低）、哪端是段尾（高），不参与定轴。
+     绝不按"矩形长边"定轴——那会让横截线水平的梯段方向判反。
   4. 步数 = 平面距离 ÷ 300mm 取整（floor），忽略按高差算出的级数；
      几何只在梯段矩形范围内生成，绝不超出楼梯范围。
   5. 每步固定 150mm 高；平面余量并到最后一级踏面。
@@ -127,6 +131,55 @@ def _group_rects(segs):
     return rects
 
 
+def _cross_lines(msp, layer_names):
+    """取标高图层的横截线（段头线/段尾线），与坡度建模 all_faces_v10.py 同构。
+
+    坡度里"画圈的是段头、段尾"——它们是标高图层里跨越坡面的横截线；
+    楼梯照此：标高图层里与梯段矩形某条对边共线的直线 = 段头/段尾线。
+    返回 [(a, b), ...]（图纸单位）。
+    """
+    out = []
+    for e in msp:
+        if e.dxf.layer not in layer_names:
+            continue
+        if e.dxftype() == "LINE":
+            a = (float(e.dxf.start.x), float(e.dxf.start.y))
+            b = (float(e.dxf.end.x), float(e.dxf.end.y))
+            out.append((a, b))
+    return out
+
+
+def _cross_axis(rect, crosses, tol=40.0):
+    """由与梯段矩形对边共线的横截线（段头/段尾线）定走向轴。
+
+    规则（用户 2026-12-22 最终定义）：边线 = 段头线与段尾线之间的连线。
+    横截线（段头/段尾线）跨越梯段宽度，边线垂直于它：
+      - 横截线是竖线（x 相近）→ 边线水平 → 走向沿 x
+      - 横截线是横线（y 相近）→ 边线竖直 → 走向沿 y
+    返回 ("x"|"y", 匹配的横截线条数)。找不到共线横截线时返回 (None, 0)，
+    调用方需据实报错，绝不改用"矩形长边"猜测（那是被明确否决的做法）。
+    """
+    x0, x1, y0, y1 = rect
+    vert = horiz = 0
+    for a, b in crosses:
+        dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+        if max(dx, dy) < tol:          # 太短，非横截线
+            continue
+        if dx <= tol and min(a[1], b[1]) <= y1 + tol and max(a[1], b[1]) >= y0 - tol:
+            # 竖线：x 落在矩形左右边界附近，且纵向覆盖矩形
+            if abs(a[0] - x0) <= tol or abs(a[0] - x1) <= tol:
+                vert += 1
+        elif dy <= tol and min(a[0], b[0]) <= x1 + tol and max(a[0], b[0]) >= x0 - tol:
+            # 横线：y 落在矩形上下边界附近，且横向覆盖矩形
+            if abs(a[1] - y0) <= tol or abs(a[1] - y1) <= tol:
+                horiz += 1
+    if vert and not horiz:
+        return "x", vert            # 横截线竖直 → 边线(走向)沿 x
+    if horiz and not vert:
+        return "y", horiz           # 横截线水平 → 边线(走向)沿 y
+    return None, max(vert, horiz)
+
+
 def _elev_texts(msp, layer_names):
     """取标高文字：优先标高图层；没有则取所有形似标高的 TEXT。"""
     out = []
@@ -186,9 +239,16 @@ def compute_stair_geometry(dxf_path, unit_scale=UNIT_SCALE, progress=None):
             return r
 
         elevs = _elev_texts(msp, elev_layers)
+        crosses = _cross_lines(msp, elev_layers)
 
         for si, rect in enumerate(rects, 1):
             x0, x1, y0, y1 = rect
+            # 走向轴 = 边线方向 = 段头/段尾两条横截线之间的连线方向。
+            # 绝不按矩形长边猜（用户对 2026-12-22 版本的明确纠正）。
+            axis, n_cross = _cross_axis(rect, crosses)
+            if axis is None:
+                say("梯段%d 标高图层找不到段头/段尾横截线，无法定边线方向，跳过（不用长边猜）" % si)
+                continue
             es = _rect_elevs(rect, elevs)
             if not es:
                 say("梯段%d 无关联标高文字，跳过" % si)
@@ -197,11 +257,8 @@ def compute_stair_geometry(dxf_path, unit_scale=UNIT_SCALE, progress=None):
             if single_elev:
                 say("梯段%d 仅关联 1 个标高，按单端标高生成（超出范围的标高忽略）" % si)
 
-            # 走向轴只由矩形边线决定：长边方向 = 边线方向 = 楼梯走向。
-            # 与坡度建模同构——段头/段尾是两条横截短边，两者之间是两条长边（边线）。
-            # 绝不再用标高文字的分离方向定轴（那是"看文字"，会把方向判反）。
-            span_x, span_y = x1 - x0, y1 - y0
-            axis = "x" if span_x >= span_y else "y"
+            # 走向轴已由横截线（段头/段尾线）定为 axis；边线垂直于横截线。
+            # 段头/段尾在边线上的两个端点：
             ends = [x0, x1] if axis == "x" else [y0, y1]
             coord = (lambda e: e[0]) if axis == "x" else (lambda e: e[1])
             w0, w1 = ((y0 * unit_scale, y1 * unit_scale) if axis == "x"
@@ -269,6 +326,7 @@ def compute_stair_geometry(dxf_path, unit_scale=UNIT_SCALE, progress=None):
                 "z_top": round(z, 4),
                 "elev_gap_m": round(elev_gap, 4) if elev_gap is not None else None,
                 "axis": axis, "single_elev": single_elev,
+                "cross_lines": n_cross,   # 定轴依据：匹配的段头/段尾横截线条数
             }
             r["segments"].append(seg)
             gap_note = ("标注总高 %.3fm（偏差 %+.3fm）" % (z_high, elev_gap)) \
@@ -293,7 +351,7 @@ def compute_stair_geometry(dxf_path, unit_scale=UNIT_SCALE, progress=None):
 
 
 def _self_test():
-    """内置双梯段合成图纸自检：验证多段、平面定步数、固定步高、几何在矩形内。"""
+    """内置合成图纸自检：验证走向由横截线（段头/段尾线）定、不看长边/文字。"""
     import tempfile
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
@@ -301,19 +359,26 @@ def _self_test():
     doc.layers.add(L)
     doc.layers.add(E)
 
-    # 梯段1（下方）：主矩形 4110.2 × 2069.1（图纸单位 mm），标高 0.000 / 1.300
+    # 梯段1（下方）：矩形 4110.2(x) × 2069.1(y)；段头/段尾横截线是竖线(左右对边)
+    # → 边线水平 → 走向 x
     p1 = [(-142.9, -1182.6), (3967.3, -1182.6),
           (3967.3, -3251.7), (-142.9, -3251.7)]
     for a, b in zip(p1, p1[1:] + p1[:1]):
         msp.add_line(a, b, dxfattribs={"layer": L})
+    msp.add_line((-142.9, -1182.6), (-142.9, -3251.7), dxfattribs={"layer": E})
+    msp.add_line((3967.3, -1182.6), (3967.3, -3251.7), dxfattribs={"layer": E})
     for txt, pos in [("%%P0.000", (47.1, -1818.1)), ("1.300", (4457.3, -1818.1))]:
         t = msp.add_text(txt, dxfattribs={"layer": E})
         t.dxf.insert = (pos[0], pos[1], 0)
 
-    # 梯段2（上方）：独立矩形 2400 × 2100（LWPOLYLINE），标高 0.000 / 4.000
+    # 梯段2（上方）：矩形 2400(x) × 2100(y)；段头/段尾横截线是横线(上下对边)
+    # → 边线竖直 → 走向 y。关键反例：长边是 x(2400>2100)，但走向必须沿 y，
+    # 证明"看横截线不看长边"（旧版按长边定成 x 是错的）。
     p2 = [(731.0, 3312.0), (3131.0, 3312.0),
           (3131.0, 1212.0), (731.0, 1212.0)]
     msp.add_lwpolyline(p2, close=True, dxfattribs={"layer": L})
+    msp.add_line((731.0, 3312.0), (3131.0, 3312.0), dxfattribs={"layer": E})
+    msp.add_line((731.0, 1212.0), (3131.0, 1212.0), dxfattribs={"layer": E})
     for txt, pos in [("%%P0.000", (1280.0, 816.2)), ("4", (1794.0, 3359.1))]:
         t = msp.add_text(txt, dxfattribs={"layer": E})
         t.dxf.insert = (pos[0], pos[1], 0)
@@ -327,15 +392,16 @@ def _self_test():
     assert len(res["segments"]) == 2, "应为 2 段，实为 %d" % len(res["segments"])
     g1, g2 = res["segments"]
     # 排序先上后下 → 段1=上方梯段(2400×2100)，段2=下方梯段(4110×2069)
-    # 关键：上方梯段两个标高文字的分离方向是 y，但长边(边线)是 x —— 验证"看边线不看文字"
-    assert g1["axis"] == "x" and g2["axis"] == "x", "两段走向都应沿长边 x（边线方向）"
-    assert g1["steps"] == 8, "上方梯段长边2.4m应8级，实为 %d" % g1["steps"]
-    assert g2["steps"] == 13, "下方梯段长边4.11m应13级，实为 %d" % g2["steps"]
-    assert res["steps"] == 21, "总步数应为 21，实为 %d" % res["steps"]
-    assert res["quads"] == 42, "四边形面应为 42，实为 %d" % res["quads"]
+    assert g1["axis"] == "y" and g2["axis"] == "x", \
+        "上方段横截线水平→走向y，下方段横截线竖直→走向x；实为 %s/%s" % (g1["axis"], g2["axis"])
+    assert g1["cross_lines"] >= 2 and g2["cross_lines"] >= 2, "每段应匹配到≥2条段头/段尾横截线"
+    assert g1["steps"] == 7, "上方段走向y、跨度2.1m应7级，实为 %d" % g1["steps"]
+    assert g2["steps"] == 13, "下方段走向x、跨度4.11m应13级，实为 %d" % g2["steps"]
+    assert res["steps"] == 20, "总步数应为 20，实为 %d" % res["steps"]
+    assert res["quads"] == 40, "四边形面应为 40，实为 %d" % res["quads"]
     s = res["surfaces"]
     assert all(len(q) == 4 for sf in s for q in sf["quads"]), "每个面应为 4 点"
-    # 方向修正：所有几何必须落在各自矩形范围内（米）
+    # 所有几何必须落在各自矩形范围内（米）
     rects = [(0.731, 3.131, 1.212, 3.312), (-0.1429, 3.9673, -3.2517, -1.1826)]
     for sf in s:
         pts = [p for q in sf["quads"] for p in q]
@@ -346,19 +412,20 @@ def _self_test():
                 ok = True
                 break
         assert ok, "几何超出所有梯段矩形：%s" % sf["name"]
-    # 固定步高 + 末级余量：上方段(8级)末级300mm，下方段(13级)末级510mm
+    # 固定步高 + 末级余量：上方段(7级)末级300mm，下方段(13级)末级510mm
     def last_tread_mm(seg_index):
         faces = [sf for sf in s if sf["segment"] == seg_index]
         return float(re.search(r"踏面(\d+)", faces[-1]["note"]).group(1))
-    assert abs(last_tread_mm(1) - 300) <= 1, "上方段(8级)末级踏面应约300mm"
+    assert abs(last_tread_mm(1) - 300) <= 1, "上方段(7级)末级踏面应约300mm"
     assert abs(last_tread_mm(2) - 510) <= 2, "下方段(13级)末级踏面应约510mm"
-    assert abs(g1["z_top"] - 1.20) < 1e-6 and abs(g1["elev_gap_m"] + 2.80) < 1e-6, \
-        "上方段实际总高应 1.20m、偏差 -2.80m"
+    assert abs(g1["z_top"] - 1.05) < 1e-6 and abs(g1["elev_gap_m"] + 2.95) < 1e-6, \
+        "上方段实际总高应 1.05m、偏差 -2.95m"
     assert abs(g2["z_top"] - 1.95) < 1e-6 and abs(g2["elev_gap_m"] - 0.65) < 1e-6, \
         "下方段实际总高应 1.95m、偏差 +0.65m"
-    print("stair 自检通过（2 段 / 21 级 / 42 四边形面 / 走向沿长边不看文字 / 固定150mm / 几何在矩形内）")
+    print("stair 自检通过（2 段 / 20 级 / 40 四边形面 / 走向看横截线不看长边 / 固定150mm / 几何在矩形内）")
 
-    # 单标高场景：第三段只有 1 个关联标高，超出范围的高端标高忽略（用户 2026-12-22 规则）
+    # 单标高场景：矩形 1623.2(x) × 2069.1(y)，长边是 y；横截线是竖线 → 走向 x
+    # 高端标高 1.300 在矩形外(11223>11057)，被忽略 → 只关联 1 个标高
     doc2 = ezdxf.new("R2010")
     msp2 = doc2.modelspace()
     doc2.layers.add(L)
@@ -367,6 +434,8 @@ def _self_test():
           (10732.7, -3251.7), (9109.5, -3251.7)]
     for a, b in zip(p3, p3[1:] + p3[:1]):
         msp2.add_line(a, b, dxfattribs={"layer": L})
+    msp2.add_line((9109.5, -1182.6), (9109.5, -3251.7), dxfattribs={"layer": E})
+    msp2.add_line((10732.7, -1182.6), (10732.7, -3251.7), dxfattribs={"layer": E})
     for txt, pos in [("%%P0.000", (9300.0, -1818.0)), ("1.300", (11223.0, -1818.0))]:
         t = msp2.add_text(txt, dxfattribs={"layer": E})
         t.dxf.insert = (pos[0], pos[1], 0)
@@ -380,14 +449,14 @@ def _self_test():
     assert g3["single_elev"] is True, "应标记为单标高段"
     assert g3["z_high"] is None and g3["elev_gap_m"] is None, "单标高段高端应为未知"
     assert abs(g3["z_low"] - 0.0) < 1e-9, "低端标高应为 0.000"
-    # 单标高段矩形 1623.2×2069.1：长边是 y → 走向沿 y（长边/边线方向），不看文字
-    assert g3["axis"] == "y", "单标高段长边是 y，走向应沿 y，实为 %s" % g3["axis"]
-    assert g3["steps"] == 6, "长边 2.069m 应 6 级（按边线），实为 %d" % g3["steps"]
+    # 长边是 y，但横截线竖直 → 走向沿 x（再次验证不看长边）
+    assert g3["axis"] == "x", "单标高段横截线竖直，走向应沿 x（非长边y），实为 %s" % g3["axis"]
+    assert g3["steps"] == 5, "走向x、跨度1.623m应5级，实为 %d" % g3["steps"]
     # 几何落在矩形内
     pts3 = [p for sf in r2["surfaces"] for q in sf["quads"] for p in q]
     assert all(9.1095 - 1e-6 <= x <= 10.7327 + 1e-6 and -3.2517 - 1e-6 <= y <= -1.1826 + 1e-6
                for x, y, z in pts3), "单标高段几何应落在矩形内"
-    print("stair 单标高自检通过（1 段 / 6 级 / 走向沿长边y / 低端0.000 / 高端未知 / 几何在矩形内）")
+    print("stair 单标高自检通过（1 段 / 5 级 / 走向看横截线x / 低端0.000 / 高端未知 / 几何在矩形内）")
 
 
 if __name__ == "__main__":
