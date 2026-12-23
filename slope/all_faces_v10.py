@@ -22,6 +22,11 @@ DXF = ROOT + "/out_test2_endpoint/input.dxf"
 OUT = ROOT + "/out_test2_endpoint/所有面_分小段_v7.png"
 OUT_PTS = ROOT + "/out_test2_endpoint/所有面_分小段_v7_点.png"
 NARC = 10
+# 分段标高线准入：两端必须分别落在坡面两条不同边线上（米），
+# 排除坡内箭头引线及贴着同一条边线的非横截线
+ANCHOR_TOL = 0.05
+# 标高线中点距最近标高文字超过此值(m)，视为无直接标注，可由段内坡度标示反推
+DIRECT_ELEV_TOL = 1.8
 
 plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -41,12 +46,17 @@ def parse_z(t):
 
 
 def nearest_z(mid, texts):
+    z, _d = nearest_z_dist(mid, texts)
+    return z
+
+
+def nearest_z_dist(mid, texts):
     z, best = None, 1e9
     for tx, ty, tz in texts:
         dd = math.dist(mid, (tx, ty))
         if dd < best:
             best, z = dd, tz
-    return z
+    return z, best
 
 
 # 面：raw 顶点带 bulge
@@ -64,6 +74,11 @@ for e in msp:
         z = parse_z(e.dxf.text)
         if z is not None:
             texts.append((e.dxf.insert.x / 1000.0, e.dxf.insert.y / 1000.0, z))
+
+# 坡度标示（百分比文字 + 三角箭头）：给无直接标高标注的横截线反推标高用
+import slope2su as _S
+_grades = _S.parse_texts(doc)[1]
+_arrows = _S.parse_arrows(doc)
 
 # 标高层全部横截线
 cross = []
@@ -95,12 +110,18 @@ for e in msp.query("LWPOLYLINE"):
 
 
 def arc_points(a, b, bulge, step=0.05):
+    """按 DXF bulge 定义展开圆弧：bulge = tan(圆心角/4)，故 theta = 4*atan(bulge)。
+
+    2026-12-22 修正：原写法 theta=2*atan(bulge) 少了一半，半径算成约 2 倍、
+    圆心偏移，扫角还可能取成长弧，导致弧形坡道与 CAD 底图严重错位（实测最大
+    偏差 1908mm）。这里与 slope2su._expand_bulge、ezdxf.math.bulge_to_arc 同口径。
+    """
     x1, y1 = a[0], a[1]; x2, y2 = b[0], b[1]
     dx, dy = x2 - x1, y2 - y1
     d = math.hypot(dx, dy)
     if d < 1e-12 or abs(bulge) < 1e-9:
         return [a]
-    theta = 2.0 * math.atan(bulge)
+    theta = 4.0 * math.atan(bulge)          # 完整圆心角（有符号，正=逆时针）
     R = d / (2.0 * math.sin(abs(theta) / 2.0))
     h = math.sqrt(max(0.0, R * R - (d / 2.0) ** 2))
     mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
@@ -108,18 +129,11 @@ def arc_points(a, b, bulge, step=0.05):
     sign = 1.0 if bulge > 0 else -1.0
     cx, cy = mx + nx * h * sign, my + ny * h * sign
     a1 = math.atan2(y1 - cy, x1 - cx)
-    a2 = math.atan2(y2 - cy, x2 - cx)
-    sweep = a2 - a1
-    if bulge > 0:
-        while sweep <= 0:
-            sweep += 2 * math.pi
-    else:
-        while sweep >= 0:
-            sweep -= 2 * math.pi
-    arc_len = abs(R * sweep)
+    arc_len = abs(R * theta)
     nseg = max(2, int(math.ceil(arc_len / step)))
-    return [(cx + R * math.cos(a1 + sweep * k / nseg),
-             cy + R * math.sin(a1 + sweep * k / nseg)) for k in range(nseg + 1)]
+    # 直接按 theta 扫角（含符号），不再用 atan2 差值补 2π，避免取成长弧
+    return [(cx + R * math.cos(a1 + theta * k / nseg),
+             cy + R * math.sin(a1 + theta * k / nseg)) for k in range(nseg + 1)]
 
 
 def extend_to_boundary(ring, a, b):
@@ -165,8 +179,11 @@ for fi, f in enumerate(faces):
             for pt in arc_points(a, b, a[2])[:-1]:
                 exp.append(pt); edge_of.append(i)
     if len(exp) < 3:
+        RINGS[fi] = ([], [])
         results.append((fi, [], [], [], [], [])); continue
     ring = exp
+    # 面内判定也要按真实展开弧（不能用 bulge 端点直连的弦多边形）
+    poly = Polygon(ring).buffer(0)
     ringline = LineString(ring + [ring[0]])
     L = ringline.length
     cum = [0.0]
@@ -181,6 +198,30 @@ for fi, f in enumerate(faces):
         s1 = cum[idxs[-1] + 1] if idxs[-1] + 1 <= len(ring) else L
         edges.append({"s0": s0, "s1": s1, "arc": abs(raw[i][2]) >= 1e-9,
                       "p0": ring[idxs[0]], "p1": ring[(idxs[-1] + 1) % len(ring)]})
+
+    # 每条原始边展开后的折线，用于判定端点落在哪条边线上
+    edge_lines = {}
+    for i in range(n):
+        pts = [ring[k] for k in range(len(ring)) if edge_of[k] == i]
+        nxt = [k for k in range(len(ring)) if edge_of[k] == (i + 1) % n]
+        if pts and nxt:
+            pts.append(ring[nxt[0]])
+        if len(pts) >= 2:
+            edge_lines[i] = LineString(pts)
+
+    def edge_ids(p):
+        return {i for i, ls in edge_lines.items() if ls.distance(Point(p)) <= ANCHOR_TOL}
+
+    # 分段标高线必须两端分别落在两条不同边线上（角点可同时属于相邻两边），
+    # 贴在同一条边上的短线（含沿边界的重复标高线）不作分段依据
+    face_cross = []
+    for (a, b) in cross:
+        if ringline.distance(Point(a)) > ANCHOR_TOL or ringline.distance(Point(b)) > ANCHOR_TOL:
+            continue
+        ea, eb = edge_ids(a), edge_ids(b)
+        if not any(i != j for i in ea for j in eb):
+            continue
+        face_cross.append((a, b))
 
     def at(s):
         s %= L
@@ -218,27 +259,33 @@ for fi, f in enumerate(faces):
                     break
         return kinds
 
-    # 2) 标高线锚点：横线两端投影到边界，标高由文字标签
+    # 2) 标高线锚点：仅用两头搭边的横截线，标高由文字标签
     anchors = []
-    for a, b in cross:
+    for a, b in face_cross:
         mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
         if poly.distance(Point(mid)) > 3.0:
             continue
         p1, p2 = extend_to_boundary(ring, a, b)
-        z = nearest_z(mid, texts)
+        z, dz = nearest_z_dist(mid, texts)
         if z is None:
             continue
         s1, s2 = ringline.project(Point(p1)), ringline.project(Point(p2))
-        anchors.append({"s": [s1, s2], "z": z, "p": [p1, p2], "mid": mid})
+        anchors.append({"s": [s1, s2], "z": z, "p": [p1, p2], "mid": mid,
+                        "direct": dz <= DIRECT_ELEV_TOL})
     uniq = []
     for an in anchors:
+        # 只有整条线重合才算重复；内凹圆弧处两条同标高线一端相近但不是同一条线
         if any(abs(u["z"] - an["z"]) < 1e-6 and
-               min(math.dist(u["p"][i], an["p"][j]) for i in (0, 1) for j in (0, 1)) < 1.0
+               min(max(math.dist(u["p"][0], an["p"][0]),
+                       math.dist(u["p"][1], an["p"][1])),
+                   max(math.dist(u["p"][0], an["p"][1]),
+                       math.dist(u["p"][1], an["p"][0]))) < 0.3
                for u in uniq):
             continue
         uniq.append(an)
     anchors = uniq
     if len(anchors) < 2:
+        RINGS[fi] = (ring, anchors)
         results.append((fi, ring, edges, anchors, [], [])); continue
 
     # 3) 每条标高线拆成两个"锚点实例"(s,z)，沿边界顺序排成一圈
@@ -275,6 +322,53 @@ for fi, f in enumerate(faces):
     for ai in ends:
         ends[ai].sort()
     order = sorted(range(len(anchors)), key=lambda ai: ends[ai][0][0])
+
+    # 坡度标示反推：大段一端有直接标高文字、另一端没有，且段内有坡度百分比+箭头，
+    # 由已知端按 坡度×(沿上坡方向距离) 反推无标注端标高（"上"/默认箭头指向即上坡）
+    for ai, aj in zip(order, order[1:]):
+        ua, ub = anchors[ai], anchors[aj]
+        if ua["direct"] == ub["direct"]:
+            continue
+        ka, na = (ua, ub) if ua["direct"] else (ub, ua)
+        m0, m1 = ka["mid"], na["mid"]
+        vx, vy = m1[0] - m0[0], m1[1] - m0[1]
+        seg_len = math.hypot(vx, vy)
+        if seg_len < 0.5:
+            continue
+        gp_list = [(g, (g["x"] / 1000.0, g["y"] / 1000.0))
+                   for g in _grades]
+        for g, gp in gp_list:
+            if not poly.contains(Point(gp)):
+                continue
+            ar = [a for a in _arrows
+                  if poly.contains(Point(a["apex"][0] / 1000.0, a["apex"][1] / 1000.0))]
+            if not ar:
+                continue
+            ar.sort(key=lambda a: math.dist((a["apex"][0] / 1000.0,
+                                             a["apex"][1] / 1000.0), gp))
+            t = ((gp[0] - m0[0]) * vx + (gp[1] - m0[1]) * vy) / (seg_len * seg_len)
+            perp = abs((gp[0] - m0[0]) * vy - (gp[1] - m0[1]) * vx) / seg_len
+            if not (-0.1 <= t <= 1.1 and perp <= 2.0):
+                continue
+            dx, dy = ar[0]["dir"]
+            nd = math.hypot(dx, dy)
+            if nd < 1e-9:
+                continue
+            sign = -1.0 if "下" in g["text"] else 1.0
+            ux, uy = sign * dx / nd, sign * dy / nd
+            na["z"] = ka["z"] + g["g"] * ((m1[0] - m0[0]) * ux + (m1[1] - m0[1]) * uy)
+            break
+    # 反推改写了锚点标高，同步重建端点表供大段采样使用
+    inst = []
+    for ai, an in enumerate(anchors):
+        inst.append((an["s"][0], an["z"], ai))
+        inst.append((an["s"][1], an["z"], ai))
+    inst.sort()
+    ends = {}
+    for s, z, ai in inst:
+        ends.setdefault(ai, []).append((s, z))
+    for ai in ends:
+        ends[ai].sort()
 
     allpts = []
     segs = []
