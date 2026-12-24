@@ -82,6 +82,70 @@ def run_slope(dxf_path, out_dir, min_seg=10, step_mm=100.0,
         return result
 
 
+def _fit_slope_plane(pts):
+    """用最小二乘把段首/段尾采样线拟合成平面 z = a*x + b*y + c。
+
+    返回 (plane, max_resid_m)；plane 为 [a, b, c] 或 None（拟合失败）。
+    平面残差由调用方判定是否足够小，小则视作单一斜面，供贴面依附。
+    """
+    import numpy as np
+    try:
+        arr = np.asarray([(float(p[0]), float(p[1]), float(p[2])) for p in pts], dtype=np.float64)
+        if len(arr) < 3:
+            return None, 1e9
+        A = np.column_stack([arr[:, 0], arr[:, 1], np.ones(len(arr))])
+        coef, *_ = np.linalg.lstsq(A, arr[:, 2], rcond=None)
+        resid = float(np.max(np.abs(A @ coef - arr[:, 2])))
+        return [float(coef[0]), float(coef[1]), float(coef[2])], resid
+    except Exception:
+        return None, 1e9
+
+
+def _clean_2d_ring(pts):
+    """把首尾线拼成的 2D 覆盖环去重、去掉共线冗余点。"""
+    out = []
+    for p in pts:
+        q = (round(float(p[0]), 6), round(float(p[1]), 6))
+        if not out or out[-1] != q:
+            out.append(q)
+    if len(out) > 1 and out[0] == out[-1]:
+        out.pop()
+    return out
+
+
+def _segment_slope_planes(fi, ring, segs, grade_tris, tol_m=0.002):
+    """取每个坡段的「段首段尾」两条等高线，形成该段依附斜面。
+
+    坡度表面由多个分段 + 三角网构成，并不是一整张平面。每个 seg 的
+    samples[0] / samples[1] 就是该段首尾两条采样线（两端跨坡向、线内等高），
+    两者对应点连成的面即该段真实坡面。用首尾线上的全部点拟合平面，
+    残差 <= tol_m 视为单一斜面，供贴面层精确贴合；否则 plane=None 回退逐面片。
+    """
+    planes = []
+    for si, seg in enumerate(segs or []):
+        ss = seg.get("samples") or []
+        if len(ss) != 2 or len(ss[0]) < 2 or len(ss[1]) < 2:
+            continue
+        head, tail = ss[0], ss[1]
+        poly = _clean_2d_ring(list(head) + list(reversed(tail)))
+        if len(poly) < 3:
+            continue
+        plane, resid = _fit_slope_plane(list(head) + list(tail))
+        if plane is None or resid > tol_m:
+            plane = None
+        planes.append({"name": "坡面%02d段%d" % (fi + 1, si + 1),
+                       "poly": poly, "plane": plane, "resid": round(resid, 6)})
+    if grade_tris:
+        # 坡度标示面（%%P 不分段）：由 grade_surface 生成，本身为单一平面
+        pts = [p for tri in grade_tris for p in tri]
+        ring2 = _clean_2d_ring(ring)
+        plane, resid = _fit_slope_plane(pts)
+        if ring2 and plane is not None and resid <= tol_m:
+            planes.append({"name": "坡面%02d坡度标示" % (fi + 1),
+                           "poly": ring2, "plane": plane, "resid": round(resid, 6)})
+    return planes
+
+
 def compute_slope_geometry(dxf_path, min_seg=10, step_mm=100.0,
                            raw_anchor=True, progress=None):
     """只算坡度三角面几何，不启动 SketchUp、不生成任何独立文件。
@@ -117,11 +181,13 @@ def compute_slope_geometry(dxf_path, min_seg=10, step_mm=100.0,
                     if Polygon(RINGS[fi][0]).buffer(0).contains(Point(px, py)):
                         grade_texts[fi] = (px, py)
         surfaces = []
+        slope_planes = []
         for fi in range(len(RINGS)):
             ring, anchors = RINGS[fi]
             if fi in GRADE_FACES:
                 tris = grade_surface(fi, ring, GRADE_FACES[fi], grade_texts)
                 note = "坡度标示%s 不分段" % GRADE_FACES[fi]["text"]
+                segs = []
             else:
                 segs = SEG_DATA.get(fi, [])
                 tris = []
@@ -137,10 +203,13 @@ def compute_slope_geometry(dxf_path, min_seg=10, step_mm=100.0,
                 "note": note,
                 "z0": round(min(allz), 3), "z1": round(max(allz), 3),
             })
+            slope_planes.extend(_segment_slope_planes(
+                fi, ring, segs, tris if fi in GRADE_FACES else None))
             say("面%02d %s 三角%d z=%.1f~%.1f"
                 % (fi + 1, note, len(tris), min(allz), max(allz)))
         result["ok"] = True
         result["surfaces"] = surfaces
+        result["slope_planes"] = slope_planes
         result["triangles"] = sum(len(s["triangles"]) for s in surfaces)
         say("有效曲面 %d 个，三角面 %d 个" % (len(surfaces), result["triangles"]))
         return result
